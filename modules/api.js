@@ -56,7 +56,7 @@ export async function fetchFollowingLives() {
       const liveInfo = item.liveInfo || item.liveDetail || {};
       let rawThumb = liveInfo.liveImageUrl || liveInfo.defaultThumbnailImageUrl || channel.channelImageUrl || '';
       if (rawThumb && typeof rawThumb === 'string') {
-        rawThumb = rawThumb.replace(/\{type\}|%7Btype%7D/g, '720');
+        rawThumb = rawThumb.replace(/\{type\}|%7Btype%7D/g, '480');
       }
 
       return {

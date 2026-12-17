@@ -17,8 +17,11 @@ async function ensureOffscreenDocument() {
     reasons: ['AUDIO_PLAYBACK'],
     justification: 'Play notification audio chime for live streams'
   });
-  await creatingOffscreenPromise;
-  creatingOffscreenPromise = null;
+  try {
+    await creatingOffscreenPromise;
+  } finally {
+    creatingOffscreenPromise = null;
+  }
 }
 
 async function hasOffscreenDocument() {
@@ -64,6 +67,17 @@ const notificationMap = new Map(); // notificationId -> { channelId, type }
 const DEFAULT_ICON = chrome.runtime.getURL('icons/icon128.png');
 
 /**
+ * Validate notification icon URL scheme (only allow https:// or extension resources)
+ */
+function resolveSafeIconUrl(url) {
+  if (!url || typeof url !== 'string') return DEFAULT_ICON;
+  if (url.startsWith('https://') || url.startsWith('chrome-extension://')) {
+    return url;
+  }
+  return DEFAULT_ICON;
+}
+
+/**
  * Safely create a notification with fallback to default icon on failure
  */
 async function safeCreateNotification(notifId, options) {
@@ -81,7 +95,24 @@ async function safeCreateNotification(notifId, options) {
 }
 
 export function getNotificationTarget(notificationId) {
-  return notificationMap.get(notificationId);
+  const cached = notificationMap.get(notificationId);
+  if (cached) return cached;
+
+  // Recover target after MV3 Service Worker restart from deterministic notification ID format
+  if (typeof notificationId === 'string') {
+    const match = notificationId.match(/^(live_start|live_end|category)_([^_]+)_\d+$/);
+    if (match) {
+      return {
+        type: match[1] === 'category' ? 'category_change' : match[1],
+        channelId: match[2]
+      };
+    }
+  }
+  return undefined;
+}
+
+export function clearNotificationTarget(notificationId) {
+  notificationMap.delete(notificationId);
 }
 
 /**
@@ -99,7 +130,7 @@ export async function notifyLiveStart(channel, settings) {
   // Chrome notification
   await safeCreateNotification(notifId, {
     type: 'basic',
-    iconUrl: channel.channelImageUrl || DEFAULT_ICON,
+    iconUrl: resolveSafeIconUrl(channel.channelImageUrl),
     title: t('notifLiveStartTitle', { channelName: channel.channelName }, lang),
     message: `${channel.liveTitle}\n[${channel.liveCategoryValue || 'Just Chatting'}]`,
     contextMessage: 'Chzzk Live Notification',
@@ -127,7 +158,7 @@ export async function notifyLiveEnd(channel, settings, prevTitle = '') {
 
   await safeCreateNotification(notifId, {
     type: 'basic',
-    iconUrl: channel.channelImageUrl || DEFAULT_ICON,
+    iconUrl: resolveSafeIconUrl(channel.channelImageUrl),
     title: t('notifLiveEndTitle', { channelName: channel.channelName }, lang),
     message: t('notifLiveEndMsg', { title }, lang),
     contextMessage: 'Chzzk Live Notification',
@@ -150,7 +181,7 @@ export async function notifyCategoryChange(channel, oldCategory, newCategory, se
 
   await safeCreateNotification(notifId, {
     type: 'basic',
-    iconUrl: channel.channelImageUrl || DEFAULT_ICON,
+    iconUrl: resolveSafeIconUrl(channel.channelImageUrl),
     title: t('notifCategoryTitle', { channelName: channel.channelName }, lang),
     message: t('notifCategoryMsg', { oldCategory: oldCat, newCategory, title: channel.liveTitle || '' }, lang),
     contextMessage: 'Chzzk Live Notification',

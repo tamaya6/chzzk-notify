@@ -16,6 +16,7 @@ import {
   notifyCategoryChange,
   updateActionBadge,
   getNotificationTarget,
+  clearNotificationTarget,
   playNotificationAudio,
   notifyTest
 } from './modules/notifications.js';
@@ -42,11 +43,12 @@ chrome.runtime.onStartup.addListener(async () => {
 
 // Setup periodic alarm
 function setupAlarm(intervalMinutes = 2) {
+  const clampedMinutes = Math.min(60, Math.max(1, Number(intervalMinutes) || 2));
   chrome.alarms.clear(ALARM_NAME, () => {
     chrome.alarms.create(ALARM_NAME, {
-      periodInMinutes: Math.max(1, intervalMinutes)
+      periodInMinutes: clampedMinutes
     });
-    console.log(`[Chzzk Notify] Alarm registered with ${intervalMinutes}m interval.`);
+    console.log(`[Chzzk Notify] Alarm registered with ${clampedMinutes}m interval.`);
   });
 }
 
@@ -86,6 +88,11 @@ async function runCheck({ isFirstRun = false } = {}) {
       console.warn('[Chzzk Notify] User not logged in to Chzzk.');
       updateActionBadge(0);
       return { authenticated: false, error: 'NOT_LOGGED_IN' };
+    }
+
+    if (liveResult.error) {
+      console.warn('[Chzzk Notify] Skipping check due to live API error:', liveResult.error);
+      return { authenticated: userStatus.loggedIn, error: liveResult.error };
     }
 
     const lives = liveResult.lives || [];
@@ -210,6 +217,7 @@ async function runCheck({ isFirstRun = false } = {}) {
  */
 chrome.notifications.onClicked.addListener(async (notificationId) => {
   const target = getNotificationTarget(notificationId);
+  clearNotificationTarget(notificationId);
   chrome.notifications.clear(notificationId);
 
   if (target && target.channelId) {
@@ -219,6 +227,10 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
     // Open Chzzk homepage as fallback
     chrome.tabs.create({ url: 'https://chzzk.naver.com' });
   }
+});
+
+chrome.notifications.onClosed?.addListener((notificationId) => {
+  clearNotificationTarget(notificationId);
 });
 
 /**
@@ -245,13 +257,18 @@ export function openStream(channelId, asPip = false) {
  * Handle messages from Popup or Settings
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id && sender.id !== chrome.runtime.id) return;
+  if (!message || typeof message.type !== 'string') return;
+
   if (message.type === 'SYNC_NOW') {
-    performCheck({ isFirstRun: false }).then(sendResponse);
+    performCheck({ isFirstRun: false })
+      .then(sendResponse)
+      .catch(err => sendResponse({ error: err.message }));
     return true;
   }
 
   if (message.type === 'OPEN_STREAM') {
-    openStream(message.channelId, message.asPip);
+    openStream(message.channelId, !!message.asPip);
     sendResponse({ success: true });
     return true;
   }
@@ -263,18 +280,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'PLAY_SOUND') {
-    playNotificationAudio(message.soundType, message.volume).then(() => {
-      sendResponse({ success: true });
-    });
+    playNotificationAudio(message.soundType, message.volume)
+      .then(() => sendResponse({ success: true }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
   if (message.type === 'TEST_NOTIFICATION') {
-    getSettings().then(settings => {
-      notifyTest(settings).then(() => {
-        sendResponse({ success: true });
-      });
-    });
+    getSettings()
+      .then(settings => notifyTest(settings))
+      .then(() => sendResponse({ success: true }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 });

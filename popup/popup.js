@@ -3,15 +3,22 @@ import { getSettings, saveSettings, getCachedChannels, updateChannelNotifySettin
 import { playTone } from '../modules/audio.js';
 import { t } from '../modules/i18n.js';
 
+const AUTO_SYNC_FRESH_MS = 30 * 1000;
+
 let allChannels = [];
 let userSettings = {};
 let isOfflineOpen = false;
+let isOfflineRendered = false;
+let currentOfflineList = [];
 let currentUserInfo = null;
 
 document.addEventListener('DOMContentLoaded', async () => {
   setupEventListeners();
-  await loadInitialData();
-  triggerSync();
+  const { lastUpdated, hasChannels } = await loadInitialData();
+  const isCacheFresh = hasChannels && lastUpdated && (Date.now() - lastUpdated) < AUTO_SYNC_FRESH_MS;
+  if (!isCacheFresh) {
+    triggerSync();
+  }
 });
 
 function getLang() {
@@ -63,13 +70,13 @@ function createSafeImage(src, fallback, className = '') {
   const img = el('img', {
     className,
     alt: '',
+    loading: 'lazy',
+    decoding: 'async',
     src: safeUrl(src, fallback)
   });
   img.addEventListener('error', () => {
-    if (img.src !== fallback) {
-      img.src = fallback;
-    }
-  });
+    img.src = fallback;
+  }, { once: true });
   return img;
 }
 
@@ -149,7 +156,7 @@ function setupEventListeners() {
   const btnRefresh = document.getElementById('btnRefresh');
   btnRefresh.addEventListener('click', () => {
     btnRefresh.classList.add('rotating');
-    triggerSync().finally(() => {
+    triggerSync({ forceRender: true }).finally(() => {
       setTimeout(() => btnRefresh.classList.remove('rotating'), 600);
     });
   });
@@ -174,6 +181,10 @@ function setupEventListeners() {
     isOfflineOpen = !isOfflineOpen;
     document.getElementById('offlineList').style.display = isOfflineOpen ? 'flex' : 'none';
     document.getElementById('offlineChevron').classList.toggle('rotated', isOfflineOpen);
+    if (isOfflineOpen && !isOfflineRendered) {
+      const query = document.getElementById('searchInput').value.trim().toLowerCase();
+      renderOfflineList(currentOfflineList, query, getLang());
+    }
   });
 
   const settingsModal = document.getElementById('settingsModal');
@@ -195,25 +206,53 @@ function setupEventListeners() {
   });
 }
 
+function getChannelsSignature(channels) {
+  return JSON.stringify((channels || []).map(ch => ({
+    id: ch.channelId,
+    live: !!ch.isLive,
+    title: ch.liveTitle || '',
+    cat: ch.liveCategoryValue || '',
+    viewers: ch.concurrentUserCount || 0,
+    thumb: ch.liveImageUrl || '',
+    avatar: ch.channelImageUrl || '',
+    name: ch.channelName || '',
+    notify: !!ch.notifyEnabled,
+    openDate: ch.openDate || ''
+  })));
+}
+
 async function loadInitialData() {
   userSettings = await getSettings();
   applyI18n();
 
   const cache = await getCachedChannels();
-  allChannels = cache.channels || [];
+  const channelSettings = cache.channelSettings || {};
+  allChannels = (cache.channels || []).map(ch => ({
+    ...ch,
+    notifyEnabled: channelSettings[ch.channelId]?.notifyEnabled ?? ch.notifyEnabled ?? true
+  }));
   currentUserInfo = cache.userInfo;
   updateUserStatusUI(currentUserInfo);
   renderChannels();
+
+  return {
+    lastUpdated: cache.lastUpdated,
+    hasChannels: allChannels.length > 0
+  };
 }
 
-async function triggerSync() {
+async function triggerSync({ forceRender = false } = {}) {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'SYNC_NOW' });
     if (res && res.channels) {
+      const prevSig = getChannelsSignature(allChannels);
+      const nextSig = getChannelsSignature(res.channels);
       allChannels = res.channels;
       currentUserInfo = res.userInfo;
       updateUserStatusUI(currentUserInfo);
-      renderChannels();
+      if (forceRender || prevSig !== nextSig) {
+        renderChannels();
+      }
     } else if (res && res.error === 'NOT_LOGGED_IN') {
       currentUserInfo = { loggedIn: false };
       updateUserStatusUI(currentUserInfo);
@@ -237,6 +276,22 @@ function updateUserStatusUI(userInfo) {
     userNick.textContent = t('notLoggedIn', {}, lang);
     userNick.title = t('notLoggedIn', {}, lang);
   }
+}
+
+function renderOfflineList(offlineList, query, lang) {
+  const offlineContainer = document.getElementById('offlineList');
+  offlineContainer.innerHTML = '';
+  if (offlineList.length === 0) {
+    offlineContainer.appendChild(el('div', {
+      className: 'empty-state',
+      textContent: query ? t('noOfflineMatching', {}, lang) : t('noOfflineCurrent', {}, lang)
+    }));
+  } else {
+    const fragment = document.createDocumentFragment();
+    offlineList.forEach(ch => fragment.appendChild(createOfflineRow(ch, lang)));
+    offlineContainer.appendChild(fragment);
+  }
+  isOfflineRendered = true;
 }
 
 function renderChannels() {
@@ -265,18 +320,18 @@ function renderChannels() {
       textContent: query ? t('noLiveMatching', {}, lang) : t('noLiveCurrent', {}, lang)
     }));
   } else {
-    liveList.forEach(ch => liveContainer.appendChild(createLiveCard(ch, lang)));
+    const fragment = document.createDocumentFragment();
+    liveList.forEach(ch => fragment.appendChild(createLiveCard(ch, lang)));
+    liveContainer.appendChild(fragment);
   }
 
-  const offlineContainer = document.getElementById('offlineList');
-  offlineContainer.innerHTML = '';
-  if (offlineList.length === 0) {
-    offlineContainer.appendChild(el('div', {
-      className: 'empty-state',
-      textContent: query ? t('noOfflineMatching', {}, lang) : t('noOfflineCurrent', {}, lang)
-    }));
+  currentOfflineList = offlineList;
+  isOfflineRendered = false;
+
+  if (isOfflineOpen) {
+    renderOfflineList(offlineList, query, lang);
   } else {
-    offlineList.forEach(ch => offlineContainer.appendChild(createOfflineRow(ch, lang)));
+    document.getElementById('offlineList').innerHTML = '';
   }
 }
 
@@ -287,7 +342,7 @@ function createLiveCard(ch, lang) {
 
   let thumbUrl = ch.liveImageUrl || '';
   if (thumbUrl && typeof thumbUrl === 'string') {
-    thumbUrl = thumbUrl.replace(/\{type\}|%7Btype%7D/g, '720');
+    thumbUrl = thumbUrl.replace(/\{type\}|%7Btype%7D/g, '480');
   }
 
   const thumbImg = createSafeImage(thumbUrl || ch.channelImageUrl, '../icons/icon128.png', 'card-thumb-img');
@@ -366,7 +421,10 @@ function createOfflineRow(ch, lang) {
 function calcUptime(openDateStr, lang) {
   if (!openDateStr) return '';
   try {
-    const start = new Date(openDateStr.replace(/-/g, '/')).getTime();
+    const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(openDateStr)
+      ? openDateStr
+      : `${openDateStr.trim().replace(' ', 'T')}+09:00`;
+    const start = new Date(normalized).getTime();
     if (isNaN(start)) return '';
     const diffMs = Math.max(0, Date.now() - start);
     const diffMins = Math.floor(diffMs / 60000);
