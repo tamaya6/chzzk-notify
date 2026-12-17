@@ -306,6 +306,8 @@ body {
   flex-direction: column;
   transition: transform 0.2s, border-color 0.2s;
   box-shadow: var(--shadow-card);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 195px;
 }
 
 .live-card:hover {
@@ -513,6 +515,8 @@ body {
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   transition: all 0.2s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 40px;
 }
 
 .offline-row:hover {

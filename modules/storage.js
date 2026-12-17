@@ -28,24 +28,33 @@ export async function saveSettings(newSettings) {
 }
 
 export async function getCachedChannels() {
-  const result = await chrome.storage.local.get(['channels', 'lastUpdated', 'userInfo', 'channelSettings']);
+  const result = await chrome.storage.local.get(['channels', 'lastUpdated', 'followingsLastUpdated', 'userInfo', 'channelSettings']);
   return {
     channels: result.channels || [],
     lastUpdated: result.lastUpdated || null,
+    followingsLastUpdated: result.followingsLastUpdated || null,
     userInfo: result.userInfo || null,
     channelSettings: result.channelSettings || {} // channelId -> { notifyEnabled: boolean }
   };
 }
 
-export async function setCachedChannels(channels, userInfo = null) {
+export async function setCachedChannels(channels, userInfo = null, { followingsUpdated = false } = {}) {
+  const now = Date.now();
   const data = {
     channels,
-    lastUpdated: Date.now()
+    lastUpdated: now
   };
+  if (followingsUpdated) {
+    data.followingsLastUpdated = now;
+  }
   if (userInfo !== null) {
     data.userInfo = userInfo;
   }
   await chrome.storage.local.set(data);
+}
+
+export async function setUserInfo(userInfo) {
+  await chrome.storage.local.set({ userInfo });
 }
 
 export async function updateChannelNotifySetting(channelId, enabled) {

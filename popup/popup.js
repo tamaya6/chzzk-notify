@@ -64,9 +64,33 @@ function safeUrl(url, fallback = '../icons/icon128.png') {
 }
 
 /**
+ * Request resized avatar from Naver CDN when possible
+ */
+function optimizeAvatarUrl(url) {
+  if (!url || typeof url !== 'string') return url;
+  try {
+    const parsed = new URL(url);
+    if (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.hostname.startsWith('.') &&
+      parsed.hostname.endsWith('.pstatic.net') &&
+      !parsed.search &&
+      !parsed.hash
+    ) {
+      return `${url}?type=f120_120_na`;
+    }
+  } catch {
+    // Relative or invalid URL: leave unchanged
+  }
+  return url;
+}
+
+/**
  * Create safe image with fallback handling
  */
-function createSafeImage(src, fallback, className = '') {
+function createSafeImage(src, fallback, className = '', secondaryFallback = null) {
   const img = el('img', {
     className,
     alt: '',
@@ -75,7 +99,14 @@ function createSafeImage(src, fallback, className = '') {
     src: safeUrl(src, fallback)
   });
   img.addEventListener('error', () => {
-    img.src = fallback;
+    if (secondaryFallback && secondaryFallback !== src) {
+      img.addEventListener('error', () => {
+        img.src = fallback;
+      }, { once: true });
+      img.src = safeUrl(secondaryFallback, fallback);
+    } else {
+      img.src = fallback;
+    }
   }, { once: true });
   return img;
 }
@@ -156,20 +187,29 @@ function setupEventListeners() {
   const btnRefresh = document.getElementById('btnRefresh');
   btnRefresh.addEventListener('click', () => {
     btnRefresh.classList.add('rotating');
-    triggerSync({ forceRender: true }).finally(() => {
+    triggerSync({ forceRender: true, forceFullSync: true }).finally(() => {
       setTimeout(() => btnRefresh.classList.remove('rotating'), 600);
     });
   });
 
   const searchInput = document.getElementById('searchInput');
   const btnClearSearch = document.getElementById('btnClearSearch');
+  let searchDebounceTimer = null;
 
   searchInput.addEventListener('input', () => {
     btnClearSearch.style.display = searchInput.value.trim() ? 'block' : 'none';
-    renderChannels();
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      renderChannels();
+    }, 80);
   });
 
   btnClearSearch.addEventListener('click', () => {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     searchInput.value = '';
     btnClearSearch.style.display = 'none';
     searchInput.focus();
@@ -241,9 +281,9 @@ async function loadInitialData() {
   };
 }
 
-async function triggerSync({ forceRender = false } = {}) {
+async function triggerSync({ forceRender = false, forceFullSync = false } = {}) {
   try {
-    const res = await chrome.runtime.sendMessage({ type: 'SYNC_NOW' });
+    const res = await chrome.runtime.sendMessage({ type: 'SYNC_NOW', forceFullSync });
     if (res && res.channels) {
       const prevSig = getChannelsSignature(allChannels);
       const nextSig = getChannelsSignature(res.channels);
@@ -346,7 +386,7 @@ function createLiveCard(ch, lang) {
   }
 
   const thumbImg = createSafeImage(thumbUrl || ch.channelImageUrl, '../icons/icon128.png', 'card-thumb-img');
-  const avatarImg = createSafeImage(ch.channelImageUrl, '../icons/icon48.png', 'streamer-avatar');
+  const avatarImg = createSafeImage(optimizeAvatarUrl(ch.channelImageUrl), '../icons/icon48.png', 'streamer-avatar', ch.channelImageUrl);
 
   return el('div', { className: 'live-card' },
     el('div', {
@@ -399,7 +439,7 @@ function createLiveCard(ch, lang) {
 }
 
 function createOfflineRow(ch, lang) {
-  const avatarImg = createSafeImage(ch.channelImageUrl, '../icons/icon48.png', 'offline-avatar');
+  const avatarImg = createSafeImage(optimizeAvatarUrl(ch.channelImageUrl), '../icons/icon48.png', 'offline-avatar', ch.channelImageUrl);
 
   return el('div', { className: 'offline-row' },
     el('div', {

@@ -3,10 +3,37 @@ import { isQuietHours } from './storage.js';
 import { t } from './i18n.js';
 
 const OFFSCREEN_PATH = 'offscreen/offscreen.html';
+const OFFSCREEN_IDLE_CLOSE_MS = 5000;
 
 // Ensure offscreen document exists for sound playback
 let creatingOffscreenPromise = null;
+let closingOffscreenPromise = null;
+let offscreenCloseTimer = null;
+
+function scheduleOffscreenClose() {
+  if (offscreenCloseTimer) {
+    clearTimeout(offscreenCloseTimer);
+  }
+  offscreenCloseTimer = setTimeout(async () => {
+    offscreenCloseTimer = null;
+    try {
+      if (chrome.offscreen?.closeDocument && await hasOffscreenDocument()) {
+        closingOffscreenPromise = chrome.offscreen.closeDocument();
+        try {
+          await closingOffscreenPromise;
+        } finally {
+          closingOffscreenPromise = null;
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to close idle offscreen document:', err);
+    }
+  }, OFFSCREEN_IDLE_CLOSE_MS);
+}
 async function ensureOffscreenDocument() {
+  if (closingOffscreenPromise) {
+    await closingOffscreenPromise.catch(() => {});
+  }
   if (await hasOffscreenDocument()) return;
   if (creatingOffscreenPromise) {
     await creatingOffscreenPromise;
@@ -33,17 +60,35 @@ async function hasOffscreenDocument() {
  * Play notification sound via offscreen document
  */
 export async function playNotificationAudio(soundType = 'chime', volume = 0.6) {
+  if (offscreenCloseTimer) {
+    clearTimeout(offscreenCloseTimer);
+    offscreenCloseTimer = null;
+  }
   try {
     await ensureOffscreenDocument();
-    // Allow offscreen script to initialize listeners if document was just created
-    await new Promise(resolve => setTimeout(resolve, 80));
-    chrome.runtime.sendMessage({
-      type: 'PLAY_SOUND',
-      soundType,
-      volume
-    });
+    const delays = [0, 60, 120];
+    let lastErr = null;
+    for (const delay of delays) {
+      if (delay > 0) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'PLAY_SOUND',
+          soundType,
+          volume
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr;
   } catch (err) {
     console.warn('Failed to play notification audio:', err);
+  } finally {
+    scheduleOffscreenClose();
   }
 }
 
@@ -118,9 +163,9 @@ export function clearNotificationTarget(notificationId) {
 /**
  * Trigger live start notification
  */
-export async function notifyLiveStart(channel, settings) {
-  if (!settings.notifyOnLiveStart) return;
-  if (isQuietHours(settings)) return;
+export async function notifyLiveStart(channel, settings, { playSound = true } = {}) {
+  if (!settings.notifyOnLiveStart) return false;
+  if (isQuietHours(settings)) return false;
 
   const notifId = `live_start_${channel.channelId}_${Date.now()}`;
   notificationMap.set(notifId, { channelId: channel.channelId, type: 'live_start' });
@@ -138,9 +183,10 @@ export async function notifyLiveStart(channel, settings) {
   });
 
   // Sound playback
-  if (settings.soundEnabled) {
+  if (playSound && settings.soundEnabled) {
     playNotificationAudio(settings.selectedSound, settings.soundVolume);
   }
+  return true;
 }
 
 /**
@@ -169,9 +215,9 @@ export async function notifyLiveEnd(channel, settings, prevTitle = '') {
 /**
  * Trigger category changed notification
  */
-export async function notifyCategoryChange(channel, oldCategory, newCategory, settings) {
-  if (!settings.notifyOnCategoryChange) return;
-  if (isQuietHours(settings)) return;
+export async function notifyCategoryChange(channel, oldCategory, newCategory, settings, { playSound = true } = {}) {
+  if (!settings.notifyOnCategoryChange) return false;
+  if (isQuietHours(settings)) return false;
 
   const notifId = `category_${channel.channelId}_${Date.now()}`;
   notificationMap.set(notifId, { channelId: channel.channelId, type: 'category_change' });
@@ -188,9 +234,10 @@ export async function notifyCategoryChange(channel, oldCategory, newCategory, se
     priority: 1
   });
 
-  if (settings.soundEnabled) {
+  if (playSound && settings.soundEnabled) {
     playNotificationAudio('pop', settings.soundVolume * 0.8);
   }
+  return true;
 }
 
 /**

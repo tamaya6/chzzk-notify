@@ -5,6 +5,7 @@ import {
   saveSettings,
   getCachedChannels,
   setCachedChannels,
+  setUserInfo,
   getPreviousState,
   savePreviousState,
   isSessionSynced,
@@ -22,7 +23,9 @@ import {
 } from './modules/notifications.js';
 
 const ALARM_NAME = 'CHZZK_CHECK_ALARM';
+const FOLLOWINGS_TTL_MS = 20 * 60 * 1000;
 let inFlightCheck = null;
+let inFlightIsFullSync = false;
 
 // Initialize extension on install or update
 chrome.runtime.onInstalled.addListener(async () => {
@@ -52,6 +55,19 @@ function setupAlarm(intervalMinutes = 2) {
   });
 }
 
+// Ensure periodic alarm exists (self-healing if Chrome dropped it)
+async function ensureAlarmExists(intervalMinutes = 2) {
+  if (!chrome.alarms?.get) return;
+  try {
+    const existing = await chrome.alarms.get(ALARM_NAME);
+    if (!existing) {
+      setupAlarm(intervalMinutes);
+    }
+  } catch (err) {
+    console.warn('[Chzzk Notify] Failed to check alarm status:', err);
+  }
+}
+
 // Alarm listener
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === ALARM_NAME) {
@@ -62,44 +78,72 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 /**
  * Main polling & difference detection engine (deduplicated for concurrent triggers)
  */
-export function performCheck({ isFirstRun = false } = {}) {
+export async function performCheck({ isFirstRun = false, forceFullSync = false } = {}) {
   if (inFlightCheck) {
+    if (forceFullSync && !inFlightIsFullSync) {
+      await inFlightCheck.catch(() => {});
+      return performCheck({ isFirstRun, forceFullSync: true });
+    }
     return inFlightCheck;
   }
-  inFlightCheck = runCheck({ isFirstRun }).finally(() => {
+  inFlightIsFullSync = !!(forceFullSync || isFirstRun);
+  inFlightCheck = runCheck({ isFirstRun, forceFullSync }).finally(() => {
     inFlightCheck = null;
+    inFlightIsFullSync = false;
   });
   return inFlightCheck;
 }
 
-async function runCheck({ isFirstRun = false } = {}) {
+async function runCheck({ isFirstRun = false, forceFullSync = false } = {}) {
   try {
     const settings = await getSettings();
-    const { channelSettings, lastUpdated } = await getCachedChannels();
+    await ensureAlarmExists(settings.pollingIntervalMinutes);
+    const {
+      channels: cachedChannels,
+      channelSettings,
+      lastUpdated,
+      followingsLastUpdated,
+      userInfo: cachedUserInfo
+    } = await getCachedChannels();
 
-    // 1. Fetch live channels & user status
-    const [liveResult, userStatus, allFollowingsResult] = await Promise.all([
-      fetchFollowingLives(),
-      fetchUserStatus(),
-      fetchAllFollowings()
-    ]);
+    const needsFullSync = forceFullSync ||
+      isFirstRun ||
+      !followingsLastUpdated ||
+      (Date.now() - followingsLastUpdated) >= FOLLOWINGS_TTL_MS ||
+      cachedChannels.length === 0 ||
+      !cachedUserInfo?.loggedIn;
 
-    if (!liveResult.authenticated && !userStatus.loggedIn) {
+    // 1. Fetch live channels (and followings/userStatus only when needed)
+    let liveResult;
+    let userStatus;
+    let allFollowingsResult = null;
+
+    if (needsFullSync) {
+      [liveResult, userStatus, allFollowingsResult] = await Promise.all([
+        fetchFollowingLives(),
+        fetchUserStatus(),
+        fetchAllFollowings()
+      ]);
+    } else {
+      liveResult = await fetchFollowingLives();
+      userStatus = cachedUserInfo;
+    }
+
+    if (!liveResult.authenticated && !liveResult.error && (!needsFullSync || !userStatus?.loggedIn)) {
       console.warn('[Chzzk Notify] User not logged in to Chzzk.');
+      await setUserInfo({ loggedIn: false });
       updateActionBadge(0);
       return { authenticated: false, error: 'NOT_LOGGED_IN' };
     }
 
     if (liveResult.error) {
       console.warn('[Chzzk Notify] Skipping check due to live API error:', liveResult.error);
-      return { authenticated: userStatus.loggedIn, error: liveResult.error };
+      return { authenticated: !!userStatus?.loggedIn, error: liveResult.error };
     }
 
     const lives = liveResult.lives || [];
-    const followings = allFollowingsResult.followings || [];
-
-    // Map all followed channels with current live status
-    const liveMap = new Map(lives.map(item => [item.channelId, item]));
+    const followingsUpdated = !!(allFollowingsResult && allFollowingsResult.authenticated && !allFollowingsResult.error);
+    const followings = followingsUpdated ? (allFollowingsResult.followings || []) : cachedChannels;
 
     // Merge all followings
     const channelMap = new Map();
@@ -148,6 +192,8 @@ async function runCheck({ isFirstRun = false } = {}) {
       });
     }
 
+    let soundToPlay = null;
+
     for (const ch of currentChannelList) {
       const prev = previousState[ch.channelId];
       const isLive = !!ch.isLive;
@@ -169,7 +215,10 @@ async function runCheck({ isFirstRun = false } = {}) {
           // A. Offline -> Live
           if (!prev.isLive && isLive) {
             console.log(`[Chzzk Notify] Live started: ${ch.channelName}`);
-            await notifyLiveStart(ch, settings);
+            const notified = await notifyLiveStart(ch, settings, { playSound: false });
+            if (notified) {
+              soundToPlay = { type: settings.selectedSound, volume: settings.soundVolume };
+            }
           }
           // B. Live -> Offline
           else if (prev.isLive && !isLive) {
@@ -183,18 +232,28 @@ async function runCheck({ isFirstRun = false } = {}) {
           // C. Category change while live
           else if (prev.isLive && isLive && prev.category && category && prev.category !== category) {
             console.log(`[Chzzk Notify] Category changed: ${ch.channelName} (${prev.category} -> ${category})`);
-            await notifyCategoryChange(ch, prev.category, category, settings);
+            const notified = await notifyCategoryChange(ch, prev.category, category, settings, { playSound: false });
+            if (notified && !soundToPlay) {
+              soundToPlay = { type: 'pop', volume: settings.soundVolume * 0.8 };
+            }
           }
         } else if (isLive) {
           // Newly followed channel that is already live
-          await notifyLiveStart(ch, settings);
+          const notified = await notifyLiveStart(ch, settings, { playSound: false });
+          if (notified) {
+            soundToPlay = { type: settings.selectedSound, volume: settings.soundVolume };
+          }
         }
       }
     }
 
+    if (soundToPlay && settings.soundEnabled) {
+      playNotificationAudio(soundToPlay.type, soundToPlay.volume);
+    }
+
     // 3. Save updated state and cache
     await savePreviousState(nextState);
-    await setCachedChannels(currentChannelList, userStatus);
+    await setCachedChannels(currentChannelList, userStatus, { followingsUpdated });
     await markSessionSynced();
 
     // 4. Update badge with current live count
@@ -261,7 +320,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') return;
 
   if (message.type === 'SYNC_NOW') {
-    performCheck({ isFirstRun: false })
+    performCheck({ isFirstRun: false, forceFullSync: !!message.forceFullSync })
       .then(sendResponse)
       .catch(err => sendResponse({ error: err.message }));
     return true;

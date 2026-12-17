@@ -2,16 +2,25 @@
 
 const CHZZK_API_BASE = 'https://api.chzzk.naver.com';
 const NAVER_GAME_API = 'https://comm-api.game.naver.com';
+const DEFAULT_TIMEOUT_MS = 10000;
+
+async function fetchWithTimeout(url, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const options = {
+    credentials: 'include',
+    headers: { 'Accept': 'application/json' }
+  };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    options.signal = AbortSignal.timeout(timeoutMs);
+  }
+  return fetch(url, options);
+}
 
 /**
  * Checks current user login status on Chzzk / Naver Game
  */
 export async function fetchUserStatus() {
   try {
-    const res = await fetch(`${NAVER_GAME_API}/nng_main/v1/user/getUserStatus`, {
-      credentials: 'include',
-      headers: { 'Accept': 'application/json' }
-    });
+    const res = await fetchWithTimeout(`${NAVER_GAME_API}/nng_main/v1/user/getUserStatus`);
     if (!res.ok) return { loggedIn: false };
     const json = await res.json();
     if (json.content && json.content.loggedIn) {
@@ -33,10 +42,7 @@ export async function fetchUserStatus() {
  */
 export async function fetchFollowingLives() {
   try {
-    const res = await fetch(`${CHZZK_API_BASE}/service/v1/channels/followings/live?size=50`, {
-      credentials: 'include',
-      headers: { 'Accept': 'application/json' }
-    });
+    const res = await fetchWithTimeout(`${CHZZK_API_BASE}/service/v1/channels/followings/live?size=50`);
 
     if (res.status === 401 || res.status === 403) {
       return { authenticated: false, lives: [] };
@@ -93,10 +99,7 @@ export async function fetchAllFollowings() {
     // Fetch pages (up to 5 pages / 250 channels)
     while (hasMore && page < 5) {
       const url = `${CHZZK_API_BASE}/service/v1/channels/followings?size=50&page=${page}`;
-      const res = await fetch(url, {
-        credentials: 'include',
-        headers: { 'Accept': 'application/json' }
-      });
+      const res = await fetchWithTimeout(url);
 
       if (res.status === 401 || res.status === 403) {
         return { authenticated: false, followings: [] };
@@ -104,25 +107,24 @@ export async function fetchAllFollowings() {
       if (!res.ok) {
         // Fallback for single query without page parameter
         if (page === 0) {
-          const fallbackRes = await fetch(`${CHZZK_API_BASE}/service/v1/channels/followings?size=100`, {
-            credentials: 'include',
-            headers: { 'Accept': 'application/json' }
-          });
+          const fallbackRes = await fetchWithTimeout(`${CHZZK_API_BASE}/service/v1/channels/followings?size=100`);
           if (fallbackRes.ok) {
             const fallbackData = await fallbackRes.json();
-            console.log('[Chzzk API] Followings fallback response:', fallbackData);
             const rawList = fallbackData?.content?.followingList ||
                             fallbackData?.content?.followings ||
                             fallbackData?.content?.data ||
                             (Array.isArray(fallbackData?.content) ? fallbackData.content : []);
             allItems.push(...rawList);
+          } else {
+            return { authenticated: true, followings: [], error: `API error: ${fallbackRes.status}` };
           }
+        } else {
+          return { authenticated: true, followings: [], error: `API error: ${res.status}` };
         }
         break;
       }
 
       const data = await res.json();
-      console.log(`[Chzzk API] Followings page ${page} response:`, data);
 
       const rawList = data?.content?.followingList ||
                       data?.content?.followings ||
